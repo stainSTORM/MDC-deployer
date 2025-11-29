@@ -1,0 +1,805 @@
+import datetime
+import os
+import random
+import time
+from dataclasses import dataclass, field
+from typing import  Dict, List
+from arkitekt_next import background, context, easy, register, startup, progress, log
+from kabinet.api.schema import (
+    Backend,
+    Definition,
+    Flavour,
+    Pod,
+    PodStatus,
+    Release,
+    Resource,
+    ListFlavour,
+    CudaSelector,
+    update_pod,
+    QualifierInput,
+    list_flavours,
+    FlavourFilter,
+    FlavourOrder,
+    Ordering,
+    adeclare_backend,
+    create_deployment,
+    dump_logs,
+    create_pod,
+    aget_pod,
+    my_pod_at,
+    delete_pod,
+    get_flavour,
+    adeclare_resource,
+)
+from api.kabinet import  get_detail_definition
+from unlok_next.api.schema import (
+    ManifestInput,
+    Requirement,
+    PublicSourceKind,
+    PublicSourceInput,
+    create_client,
+)
+import rekuest_next
+import koil
+from enum import Enum
+from typing import Optional, Dict
+import re
+import subprocess
+# Connect to local Dockers
+
+
+ME = os.getenv("ME_ID", "FAKE GOD")
+ARKITEKT_GATEWAY = os.getenv("ARKITEKT_GATEWAY", "caddy")
+ARKITEKT_NETWORK = os.getenv("ARKITEKT_NETWORK", "next_default")
+
+class ResourceState(str, Enum):
+    """Slurm node states"""
+    ALLOCATED = "allocated"  # Node is allocated to one or more jobs
+    COMPLETING = "completing"  # Node is in the process of completing jobs
+    DOWN = "down"  # Node is unavailable for use
+    DRAINED = "drained"  # Node is unavailable for use per system administrator request
+    DRAINING = "draining"  # Node is currently executing jobs but will not accept new jobs
+    FAIL = "fail"  # Node is expected to fail soon and is unavailable for use
+    FAILING = "failing"  # Node is currently executing jobs but expected to fail soon
+    FUTURE = "future"  # Node is not yet fully configured but is expected to be available
+    IDLE = "idle"  # Node is not allocated to any jobs and is available for use
+    MAINT = "maint"  # Node is currently in a reservation with a flag value of "maintenance"
+    MIXED = "mixed"  # Node has some of its CPUs allocated while others are idle
+    RESERVED = "reserved"  # Node is in an advanced reservation and not generally available
+    UNKNOWN = "unknown"  # Slurm controller has not yet communicated with the node
+
+@dataclass
+class Job:
+    job_id: str
+    resource: Resource
+
+class SlurmClient:
+    def __init__(self):
+
+    def list_resources(self) -> List[Dict]:
+        """Parse sinfo output and return list of node info dicts for adeclare_resource."""
+        # Format: NodeName State CPUs Memory Partitions GRES
+        result = os.popen("sinfo -N -h -o '%N|%t|%c|%m|%R|%G'").read()
+        
+        # Parse the output
+        
+        def parse_gres(gres_string: str) -> Dict[str, str]:
+            """Parse GRES string into a dictionary of key-value pairs."""
+            gres_dict = {}
+            if not gres_string or gres_string == "(null)":
+            return gres_dict
+            
+            # Split by comma to get individual GRES entries
+            entries = gres_string.split(',')
+            for entry in entries:
+            # Match patterns like "gpu:tesla-t4:1" or "gpu_memory:no_consume:15G"
+            # Also handle "localtmp:262G" (simple key:value)
+            parts = entry.split(':')
+            if len(parts) >= 2:
+                key = parts[0]
+                # Join remaining parts as value (handles cases with multiple colons)
+                value = ':'.join(parts[1:])
+                gres_dict[key] = value
+            
+            return gres_dict
+        
+        def map_slurm_state(slurm_state: str) -> ResourceState:
+            """Map Slurm state abbreviations to ResourceState enum."""
+            state_mapping = {
+            'alloc': ResourceState.ALLOCATED,
+            'comp': ResourceState.COMPLETING,
+            'down': ResourceState.DOWN,
+            'drain': ResourceState.DRAINED,
+            'drng': ResourceState.DRAINING,
+            'fail': ResourceState.FAIL,
+            'failg': ResourceState.FAILING,
+            'futr': ResourceState.FUTURE,
+            'idle': ResourceState.IDLE,
+            'maint': ResourceState.MAINT,
+            'mix': ResourceState.MIXED,
+            'resv': ResourceState.RESERVED,
+            }
+            
+            # Remove suffixes like '*', '-', '#' from state
+            clean_state = slurm_state.rstrip('*-#~')
+            return state_mapping.get(clean_state, ResourceState.UNKNOWN)
+        
+        # Track unique nodes (sinfo outputs one line per CPU, so we need to deduplicate)
+        nodes_dict = {}
+        
+        for line in result.strip().split('\n'):
+            if not line:
+            continue
+            
+            parts = line.split('|')
+            if len(parts) < 6:
+            continue
+            
+            node_name = parts[0]
+            state = parts[1]
+            cpus = parts[2]
+            memory = parts[3]
+            partition = parts[4]
+            gres = parts[5]
+            
+            # Use node_name as key to avoid duplicates
+            if node_name not in nodes_dict:
+                gres_parsed = parse_gres(gres)
+                gpu_gres = gres_parsed.get('gpu', None)
+                
+                # Build qualifiers list
+                qualifiers = [
+                    QualifierInput(key="state", value=map_slurm_state(state).value),
+                    QualifierInput(key="cpus", value=str(cpus)),
+                    QualifierInput(key="memory_mb", value=str(memory)),
+                    QualifierInput(key="partitions", value=partition),
+                ]
+                
+                # Add GPU qualifiers if present
+                if gpu_gres:
+                    # GPU vendor mapping
+                    gpu_to_vendor = {
+                        'a40': 'nvidia',
+                        'h100': 'nvidia',
+                        'h200': 'nvidia',
+                        'tesla-t4': 'nvidia',
+                        'tesla-v100': 'nvidia',
+                        'v100': 'nvidia',
+                        'a100': 'nvidia',
+                        'mi250': 'amd',
+                        'mi100': 'amd',
+                        'radeon': 'amd',
+                    }
+                    
+                    # Parse GPU GRES: format is "model:count" or "model:count(S:socket)"
+                    # Remove socket binding suffix first: "tesla-t4:1(S:0)" -> "tesla-t4:1"
+                    gpu_cleaned = gpu_gres.split('(')[0]
+                    parts = gpu_cleaned.split(':')
+                    
+                    gpu_model = parts[0] if len(parts) > 0 else gpu_cleaned
+                    qualifiers.append(QualifierInput(key="gpu", value=gpu_model))
+                    
+                    # Extract GPU count if present
+                    if len(parts) > 1 and parts[-1].isdigit():
+                        qualifiers.append(QualifierInput(key="gpu_count", value=parts[-1]))
+                    
+                    # Add GPU vendor if we can map it
+                    vendor = gpu_to_vendor.get(gpu_model.lower())
+                    if vendor:
+                        qualifiers.append(QualifierInput(key="gpu_vendor", value=vendor))
+                
+                nodes_dict[node_name] = {
+                    'local_id': node_name,
+                    'name': node_name,
+                    'qualifiers': qualifiers,
+                    'partitions': [partition],
+                    'state': map_slurm_state(state).value,
+                    'cpus': int(cpus),
+                    'gpu': gpu_gres,
+                }
+            else:
+                # Add partition if it's new
+                if partition not in nodes_dict[node_name]['partitions']:
+                    nodes_dict[node_name]['partitions'].append(partition)
+                    # Update the partitions qualifier
+                    for q in nodes_dict[node_name]['qualifiers']:
+                        if q.key == 'partitions':
+                            q.value = ','.join(nodes_dict[node_name]['partitions'])
+                            break
+        
+        return list(nodes_dict.values())
+
+    def read_log(self, local_id: str) -> str:
+        """Read the log file for a given job/pod."""
+        log_path = f"slurm_{local_id}.out"
+        try:
+            with open(log_path, 'r') as f:
+                return f.read()
+        except FileNotFoundError:
+            return f"Log file not found: {log_path}"
+        except Exception as e:
+            return f"Error reading log file: {e}"
+
+    def stop_pod(self, local_id: str) -> None:
+        """Stop a pod/job given its local_id."""
+        result = subprocess.run(["scancel", local_id], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to cancel job {local_id}: {result.stderr}")
+
+    def run_job(       
+        self,
+        context: ArkitektContext,
+        image_url : str,
+        comment: Dict[str, str],
+        environment: Dict[str, str],
+        client_token: str,
+        caddy_url : str ,
+        flavour_params: Dict[str, str],
+        timeout: int = 300,
+        ) -> Job:
+        """
+        This function does the heavy lifting!
+
+        Given the flavour and the resources it needs to decide:
+         - Which node selection to run on
+         - How to run the apptainer container with sbatch
+         - What parameters to pass to sbatch
+        """
+        
+        def do_complicated_selection_logic(context: ArkitektContext) -> (Optional[str], Optional[str], Optional[str]):
+            """ This function decides on which node and with which gres to run the job.
+                It also constructs the command to run inside the apptainer container.
+            """
+            node = maxg06  # Placeholder for node selection logic
+            gres = "gpu:1"  # Placeholder for gres selection logic
+            command = [ # Placeholder for command construction logic
+                "apptainer",
+                "exec",
+                # This is a bit hacky but we get the working dir from docker inspect
+                "--pwd",
+                str(docker_inspect_workdir.stdout.replace("'","").replace("\n","")),
+                # We need to fix some issues with SSL certificates inside the container
+                # So we bind mount the host's certs into the container
+                "--env",
+                "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt",
+                "--bind",
+                "/etc/pki/tls/certs/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt",
+                # Insert logic here to either use --nv or --rocm based on GPU flavour
+                "--nv",
+                # The command we run inside the container
+                "arkitekt-next",
+                "run",
+                "prod",
+                "--url",
+                f"{context.endpoint_url}",
+                f"{'--token' if client_token else ''}",
+                f"{client_token if client_token else ''}",
+            ]        
+            return node, gres, command
+
+        node, gres, command = do_complicated_selection_logic()
+
+        sbatch_args = [
+            "sbatch",
+        ]
+        
+        if node:
+            sbatch_args.extend(["--nodelist", node])
+        if gres:
+            sbatch_args.extend(["--gres", gres])
+        if command:
+            sbatch_args.extend(["--wrap", command])
+        
+        result = subprocess.run(
+            sbatch_args, 
+            capture_output=True, 
+            text=True,
+            timeout=timeout,
+            )
+        
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to submit job in {timeout} sec: {result.stderr}")
+        
+        # Extract job ID from "Submitted batch job 12345"
+        job = Job()
+        job.id = result.stdout.strip().split()[-1]
+        return job
+        
+
+def _params_from_flavour(flavour: ListFlavour) -> Dict[str, str]:
+    """ This function returns additional parameters needed to run
+        the container with a flavour.
+    """
+    params: Dict[str, str] = {}
+    return params
+
+
+@context
+@dataclass
+class ArkitektContext:
+    backend: Backend
+    manager: SlurmClient
+    instance_id: str
+    gateway: str = field(default=ARKITEKT_GATEWAY)
+    network: str = field(default=ARKITEKT_NETWORK)
+    resources: List[Resource] = field(default_factory=list)
+
+
+# Map Docker container status to PodStatus
+pod_status_mapping = {
+    "created": PodStatus.PENDING,
+    "running": PodStatus.RUNNING,
+    "paused": PodStatus.STOPPED,
+    "restarting": PodStatus.PENDING,
+    "removing": PodStatus.STOPPING,
+    "exited": PodStatus.STOPPED,
+    "dead": PodStatus.FAILED,
+}
+
+@startup
+async def on_startup(instance_id: str) -> ArkitektContext:
+    """ A startup function that runs when the actor starts up."""
+    print("Starting up")
+
+    backend = await adeclare_backend(instance_id=instance_id, name="MDC-Slurm-Apptainer", kind="slurm-apptainer")
+
+    slurm_client = SlurmClient()
+    slurm_nodes = slurm_client.list_resources()
+    
+    print(f"Found {len(slurm_nodes)} Slurm nodes")
+    
+    resources = []
+    for node_info in slurm_nodes:
+        print(f"Declaring resource: {node_info['name']} (state: {node_info['state']}, cpus: {node_info['cpus']}, gpu: {node_info['gpu']})")
+        resource = await adeclare_resource(
+            local_id=node_info['local_id'],
+            backend=backend.id,
+            name=node_info['name'],
+            qualifiers=node_info['qualifiers']
+        )
+        resources.append(resource)
+
+    return ArkitektContext(
+        manager=slurm_client,
+        gateway=ARKITEKT_GATEWAY,
+        network=ARKITEKT_NETWORK,
+        backend=backend,
+        instance_id=instance_id,
+        resources=resources,
+    )
+    
+
+@register
+def move(pod: Pod, target: Resource) -> Pod:
+    """
+    Doesn't move the container, rather than restarts it somewhere else
+    """
+    raise NotImplementedError("Pod migration is not yet supported for Slurm-Apptainer backend")
+    pass
+
+
+@background
+def container_checker(context: ArkitektContext) -> None: # @jhnnsrs When we use this to not only check the container maybe update is a better name
+    """ A background function that runs in the background.
+
+    It checks for containers that are no longer pods and updates their status.
+    If a container is no longer a pod, it stops and removes it, to ensure that the pod is not running anymore.
+    
+
+    """
+    print("Checking the status of containers in the background")
+
+    pod_status: Dict[str, str] = {}
+    
+    node_status: Dict[str, str] = {}
+
+    while True:
+        print("Checking containers...")
+        # SQUEUE UPDATING STATUS FOR ALL PODS RUNNING ON THIS INSTANCE
+        docker = context.docker
+
+        my_containers = []
+        container = docker.containers.list(all=True) # list all JOBS ($squeue -u $USER)
+        for c in container:
+            if "arkitekt.live.kabinet" in c.labels:
+                classifier = c.labels["arkitekt.live.kabinet"]
+                if classifier != ME:
+                    continue
+                my_containers.append(c)
+
+        for container in my_containers:
+            
+            
+            
+            old_status = pod_status.get(container.id, None)
+            if container.status != old_status:
+                
+                try:
+                    pod = my_pod_at(context.instance_id, container.id)
+                except Exception as e:
+                    print("Error getting pod", e)
+                    print("Container is not a pod anymore, removing", container.id)
+                    # scancel
+                    container.stop()
+                    container.remove()
+                    continue
+                
+                
+                # Get the appropriate pod status, default to UNKOWN for unmapped statuses
+                new_pod_status = pod_status_mapping.get(container.status, PodStatus.UNKOWN)
+                
+                p = update_pod(
+                    local_id=container.id,
+                    status=new_pod_status,
+                    instance_id=context.instance_id,
+                )
+
+                pod_status[container.id] = container.status
+                print(f"Updated Container Status: {old_status} -> {new_pod_status}")
+
+                try:
+                    logs = container.logs(tail=60)
+                    dump_logs(p.id, logs.decode("utf-8")) # TODO: figure out
+                except Exception as e:
+                    print("Error getting container logs", e)
+                    
+                    
+        # run sinfo to get the available nodes
+        #        
+        
+        # if node has change
+        # update_node(node_id, status)  
+                    
+                    
+
+        koil.sleep(5)
+
+
+@register
+def refresh_logs(context: ArkitektContext, pod: Pod) -> Pod:
+    """
+    Refreshes the logs of a pod by getting the logs from the container and updating the logs of the pod.
+    """
+    printf("Refreshing log of {pod.pod_id}")
+    logs = context.manager.read_log(pod.pod_id)
+    dump_logs(pod.id, logs.decode("utf-8"))
+    return pod
+
+
+@register
+def restart(pod: Pod, context: ArkitektContext) -> Pod:
+    """
+    Restarts a pod by stopping and starting it again.
+    """
+    raise NotImplementedError("Pod restart is not yet supported for Slurm-Apptainer backend")
+    pass
+
+
+@register
+def stop(pod: Pod, context: ArkitektContext) -> Pod:
+    """
+    Stops a pod by stopping and does not start it again.
+    """
+    context.manager.stop_pod(pod.local_id)
+    return pod
+
+
+@register
+def remove(pod: Pod, context: ArkitektContext) -> Pod:
+    """
+    Remove a pod by stopping and removing it.
+    This pod will not be able to be started again.
+    """
+    stop(pod, context)
+    delete_pod(pod.id)
+    return pod
+
+
+@register 
+def auto_install(context: ArkitektContext, definition: Definition) -> Pod:
+    raise NotImplementedError("Auto-install is not yet supported for Slurm-Apptainer backend")
+
+    flavours = list_flavours(
+        filters=FlavourFilter(hasDefinitions=[definition.id]),
+        order=FlavourOrder(releasedAt=Ordering.DESC),
+    )
+
+    if not flavours:
+        print("No flavours found for definition", definition.id)
+        return
+
+    flavour = flavours[0]
+
+    print("Found flavour", flavour.id)
+    
+    print("Deploying flavour", flavour.id)
+    
+    flavour = get_flavour(flavour.id)
+    
+    pod = deploy_flavour(flavour, context)
+    return pod
+
+
+# ToDo: @jhnnsrs I don't have a way to pass a resource yet
+@register
+def deploy_flavour(flavour: Flavour, context: ArkitektContext) -> Pod:
+    """
+    Deploys a specific flavour on the current docker instance.
+    """
+
+    manager: SlurmClient = context.manager
+    caddy_url = context.gateway
+    network = context.network
+
+    # run sinfo to get the available nodes
+    # list of nodes
+    # sleect best based on selector and qualifiers
+    
+    release = flavour.release
+
+    progress(0)
+
+    print(flavour.requirements)
+
+    print(
+        [Requirement(**req.model_dump()) for req in flavour.requirements]
+    )
+
+    client = create_client(
+        manifest=ManifestInput(
+            identifier=release.app.identifier,
+            version=release.version,
+            scopes=flavour.manifest["scopes"],
+            requirements=[Requirement(**req.model_dump()) for req in flavour.requirements],
+            publicSources=[
+                PublicSourceInput(kind=PublicSourceKind.GITHUB, url=flavour.repo.url)
+            ]
+        ),   
+    )
+
+    # Comment: With slurm we could pull to some shared storage like scratch if we want to
+    #           but for now we just run on the node which includes pulling the image 
+    #
+    # # Track progress of each layer and global GB info
+    # layer_progress = {}
+    # last_update = time.time()
+    # current_status = ""
+    # status_updates = 5
+    
+    # progress(10, "Pulling image")
+    # for line in docker.api.pull(flavour.image.image_string, stream=True, decode=True):
+    #     if 'id' in line and 'progress' in line:
+    #         # Update progress based on pull status
+    #         progress_detail = line.get('progressDetail', {})
+    #         if progress_detail and 'current' in progress_detail and 'total' in progress_detail:
+    #             layer_id = line['id']
+    #             layer_progress[layer_id] = (progress_detail['current'] / progress_detail['total']) * 100
+    #             avg_progress = int(sum(layer_progress.values()) / len(layer_progress)) // 2
+                
+    #             # Extract GB info without progress symbols
+    #             progress_str = line.get('progress', '')
+    #             progress_str = progress_str.replace('\[', '').replace('>', '').replace('\]', '').replace('=', '')
+    #             gb_info = ' '.join(word for word in progress_str.split() if 'GB' in word)
+                
+    #             current_status = f"Pulling: {line.get('status', '')}"
+    #             if gb_info:
+    #                 current_status += f" - {gb_info}"
+                
+    #             # Only update progress every 10 seconds
+    #             if time.time() - last_update >= status_updates:
+    #                 progress(avg_progress, current_status)
+    #                 last_update = time.time()
+                    
+    #     elif 'status' in line:
+    #         current_status = f"Status: {line['status']}"
+    #         if time.time() - last_update >= status_updates:
+    #             progress(30, current_status)
+    #             last_update = time.time()
+
+    # progress(60, "Pulled image")
+
+    deployment = create_deployment(
+        flavour=flavour,
+        instance_id=context.instance_id,
+        local_id=flavour.image.image_string,
+        # last_pulled=datetime.datetime.now(),
+    )
+    progress(70, "Starting container")
+
+    flavour_params = _params_from_flavour(flavour)
+
+    job = manager.run_job(
+        context=context,
+        image_url =flavour.image.image_string,
+        comment={
+            "arkitekt.live.kabinet": ME,
+            "arkitekt.live.kabinet.deployment": deployment.id,
+            },
+        environment={
+            "FAKTS_TOKEN": client.token,
+            },
+        client_token=client.token,
+        caddy_url=caddy_url,
+        extra_params=flavour_params,
+    )
+
+    # print(
+    #     "Deployed container on network",
+    #     network,
+    #     client.token,
+    #     caddy_url,
+    #     container.name,
+    # )
+
+    progress(90)
+
+    z = create_pod(
+        deployment=deployment,
+        instance_id=context.instance_id,
+        local_id=job.id,
+        client_id=client.oauth2_client.client_id,
+        resource=job.resource,
+    )
+
+    return z
+
+
+@register
+def deploy(release: Release, context: ArkitektContext) -> Pod:
+    """Deploy
+
+    Deploys a release to the current docker instance.
+
+
+    Parameters
+    ----------
+
+    release: Release
+        The release to deploy
+
+    context: ArkitektContext
+        The context of the current instance
+
+    
+    Returns
+    -------
+
+    Pod
+        The pod that was deployed
+
+    """
+
+
+    print(release)
+    docker: DockerClient = context.docker
+    caddy_url = context.gateway
+    network = context.network
+
+    # run sinfo to get the available nodes
+    # list of 
+    
+
+
+    flavour = release.flavours[0]
+    
+    
+    
+    
+    
+    
+
+    progress(0)
+
+    print(flavour.requirements)
+
+    print(
+        [Requirement(**req.model_dump()) for req in flavour.requirements]
+    )
+
+    client = create_client(
+            manifest=ManifestInput(
+                identifier=release.app.identifier,
+                version=release.version,
+                scopes=flavour.manifest["scopes"],
+                requirements=[Requirement(**req.model_dump()) for req in flavour.requirements],
+                publicSources=[
+                    PublicSourceInput(kind=PublicSourceKind.GITHUB, url=flavour.repo.url)
+                ]
+            ),
+           
+    )
+
+    # Track progress of each layer and global GB info
+    layer_progress = {}
+    last_update = time.time()
+    current_status = ""
+    status_updates = 5
+    
+    progress(10, "Pulling image")
+    for line in docker.api.pull(flavour.image.image_string, stream=True, decode=True):
+        if 'id' in line and 'progress' in line:
+            # Update progress based on pull status
+            progress_detail = line.get('progressDetail', {})
+            if progress_detail and 'current' in progress_detail and 'total' in progress_detail:
+                layer_id = line['id']
+                layer_progress[layer_id] = (progress_detail['current'] / progress_detail['total']) * 100
+                avg_progress = int(sum(layer_progress.values()) / len(layer_progress)) // 2
+                
+                # Extract GB info without progress symbols
+                progress_str = line.get('progress', '')
+                progress_str = progress_str.replace('\[', '').replace('>', '').replace('\]', '').replace('=', '')
+                gb_info = ' '.join(word for word in progress_str.split() if 'GB' in word)
+                
+                current_status = f"Pulling: {line.get('status', '')}"
+                if gb_info:
+                    current_status += f" - {gb_info}"
+                
+                # Only update progress every 10 seconds
+                if time.time() - last_update >= status_updates:
+                    progress(avg_progress, current_status)
+                    last_update = time.time()
+                    
+        elif 'status' in line:
+            current_status = f"Status: {line['status']}"
+            if time.time() - last_update >= status_updates:
+                progress(30, current_status)
+                last_update = time.time()
+
+    progress(60, "Pulled image")
+    progress(60, "Pulled image")
+
+    deployment = create_deployment(
+        flavour=flavour,
+        instance_id=context.instance_id,
+        local_id=flavour.image.image_string,
+        last_pulled=datetime.datetime.now(),
+    )
+
+    progress(70, "Starting container")
+
+
+    print(os.getenv("ARKITEKT_GATEWAY"))
+
+    # COnver step here for apptainer
+
+    extra_params = _docker_params_from_flavour(flavour)
+
+    print(extra_params)
+
+    # sbatch async run here
+    # job_ID = subprocess.run(["sbatch", "script.sh"], capture_output=True, text=True)
+    container = docker.containers.run(
+        flavour.image.image_string,
+        detach=True,
+        labels={
+            "arkitekt.live.kabinet": ME,
+            "arkitekt.live.kabinet.deployment": deployment.id,
+        },
+        environment={"FAKTS_TOKEN": client.token},
+        command=f"arkitekt-next run prod --token {client.token} --url {caddy_url}",
+        network=network,
+        **extra_params
+        
+    )
+
+    print(
+        "Deployed container on network",
+        network,
+        client.token,
+        caddy_url,
+        container.name,
+    )
+    
+    progress(90)
+
+    resource = random.choice(context.resources)
+
+    z = create_pod(
+        deployment=deployment,
+        instance_id=context.instance_id,
+        local_id=container.id, # job_ID
+        client_id=client.oauth2_client.client_id,
+        resource=resource,
+    )
+
+    return z
