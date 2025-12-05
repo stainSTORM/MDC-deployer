@@ -31,7 +31,6 @@ from kabinet.api.schema import (
     get_flavour,
     adeclare_resource,
 )
-from api.kabinet import  get_detail_definition
 from unlok_next.api.schema import (
     ManifestInput,
     Requirement,
@@ -51,6 +50,7 @@ import subprocess
 ME = os.getenv("ME_ID", "FAKE GOD")
 ARKITEKT_GATEWAY = os.getenv("ARKITEKT_GATEWAY", "caddy")
 ARKITEKT_NETWORK = os.getenv("ARKITEKT_NETWORK", "next_default")
+DRYRUN = True
 
 class ResourceState(str, Enum):
     """Slurm node states"""
@@ -70,11 +70,31 @@ class ResourceState(str, Enum):
 
 @dataclass
 class Job:
-    job_id: str
-    resource: Resource
+    job_id: str | None = None
+    state: str | None = None
+    name: str | None = None
+    user: str | None = None
+    nodelist: str | None = None
+    comment: List[str] | None = None
+    resource: List[Resource] | None = None
+
+
+# Map Docker container status to PodStatus
+pod_status_mapping = {
+    "created": PodStatus.PENDING,
+    "running": PodStatus.RUNNING,
+    "paused": PodStatus.STOPPED,
+    "restarting": PodStatus.PENDING,
+    "removing": PodStatus.STOPPING,
+    "exited": PodStatus.STOPPED,
+    "dead": PodStatus.FAILED,
+}
+
 
 class SlurmClient:
     def __init__(self):
+        pass
+
 
     def list_resources(self) -> List[Dict]:
         """Parse sinfo output and return list of node info dicts for adeclare_resource."""
@@ -87,19 +107,19 @@ class SlurmClient:
             """Parse GRES string into a dictionary of key-value pairs."""
             gres_dict = {}
             if not gres_string or gres_string == "(null)":
-            return gres_dict
+                return gres_dict
             
             # Split by comma to get individual GRES entries
             entries = gres_string.split(',')
             for entry in entries:
-            # Match patterns like "gpu:tesla-t4:1" or "gpu_memory:no_consume:15G"
-            # Also handle "localtmp:262G" (simple key:value)
-            parts = entry.split(':')
-            if len(parts) >= 2:
-                key = parts[0]
-                # Join remaining parts as value (handles cases with multiple colons)
-                value = ':'.join(parts[1:])
-                gres_dict[key] = value
+                # Match patterns like "gpu:tesla-t4:1" or "gpu_memory:no_consume:15G"
+                # Also handle "localtmp:262G" (simple key:value)
+                parts = entry.split(':')
+                if len(parts) >= 2:
+                    key = parts[0]
+                    # Join remaining parts as value (handles cases with multiple colons)
+                    value = ':'.join(parts[1:])
+                    gres_dict[key] = value
             
             return gres_dict
         
@@ -129,11 +149,11 @@ class SlurmClient:
         
         for line in result.strip().split('\n'):
             if not line:
-            continue
+                continue
             
             parts = line.split('|')
             if len(parts) < 6:
-            continue
+                continue
             
             node_name = parts[0]
             state = parts[1]
@@ -209,6 +229,80 @@ class SlurmClient:
         
         return list(nodes_dict.values())
 
+
+    def list_user_queue(self) -> List[Dict]:
+        """List jobs in the user's queue or all jobs using squeue.
+        This method queries the Slurm workload manager to retrieve information about
+        jobs in the queue. It can be configured to show only the current user's jobs
+        or all jobs in the system.
+        Args:
+            all (bool, optional): If True, list all jobs in the queue regardless of user.
+                If False, list only jobs belonging to the current user (determined by
+                the USER environment variable). Defaults to False.
+        Returns:
+            List[Dict]: A list of dictionaries, where each dictionary represents a job
+                with the following keys:
+                - 'job_id' (str): The unique job identifier
+                - 'state' (str): The current state of the job (e.g., PENDING, RUNNING)
+                - 'name' (str): The name of the job
+                - 'user' (str): The username of the job owner
+                - 'nodelist' (str): The list of nodes assigned to the job
+                - 'comment' (Dict[str, str]): Parsed comment field from the job
+        Raises:
+            RuntimeError: If the squeue command fails to execute successfully.
+        Example:
+            >>> jobs = self.list_user_queue()
+            >>> for job in jobs:
+            ...     print(f"Job {job['job_id']}: {job['state']}")
+            >>> all_jobs = self.list_user_queue(all=True)
+        """
+        """List jobs in the user's queue using squeue."""
+        user_option = ["-u", os.getenv("USER")] if not all else []
+        result = subprocess.run(
+            ["squeue", "-h", "-o", "%i|%T|%j|%u|%N|%k"] + user_option,
+            capture_output=True,
+            text=True,
+        )
+        
+        if result.returncode != 0:
+            raise RuntimeError(f"Failed to list user queue: {result.stderr}")
+        
+        def parse_comment(comment_str: str) -> List[str]:
+            """Parse comment string into a list of comma-separated strings."""
+            if not comment_str or comment_str == "(null)":
+                return []
+            
+            # Split by comma and strip whitespace from each entry
+            return [entry.strip() for entry in comment_str.split(',') if entry.strip()]
+        
+        jobs = []
+        for line in result.stdout.strip().split('\n'):
+            if not line:
+                continue
+            
+            parts = line.split('|')
+            if len(parts) < 6:
+                continue
+            
+            job_id = parts[0]
+            state = parts[1]
+            name = parts[2]
+            user = parts[3]
+            node_list = parts[4]
+            comment = parse_comment(parts[5])
+            
+            jobs.append({
+                'job_id': job_id,
+                'state': state,
+                'name': name,
+                'user': user,
+                'nodelist': node_list,
+                'comment': comment,
+            })
+        
+        return jobs
+    
+    
     def read_log(self, local_id: str) -> str:
         """Read the log file for a given job/pod."""
         log_path = f"slurm_{local_id}.out"
@@ -220,15 +314,10 @@ class SlurmClient:
         except Exception as e:
             return f"Error reading log file: {e}"
 
-    def stop_pod(self, local_id: str) -> None:
-        """Stop a pod/job given its local_id."""
-        result = subprocess.run(["scancel", local_id], capture_output=True, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to cancel job {local_id}: {result.stderr}")
 
     def run_job(       
         self,
-        context: ArkitektContext,
+        context: "ArkitektContext",
         image_url : str,
         comment: Dict[str, str],
         environment: Dict[str, str],
@@ -275,9 +364,10 @@ class SlurmClient:
                 f"{'--token' if client_token else ''}",
                 f"{client_token if client_token else ''}",
             ]        
-            return node, gres, command
+            comment = [ME]
+            return node, gres, command, comment
 
-        node, gres, command = do_complicated_selection_logic()
+        node, gres, command, comment = do_complicated_selection_logic()
 
         sbatch_args = [
             "sbatch",
@@ -289,21 +379,39 @@ class SlurmClient:
             sbatch_args.extend(["--gres", gres])
         if command:
             sbatch_args.extend(["--wrap", command])
+        if comment:
+            sbatch_args.extend(["--comment", ",".join(comment)])
         
-        result = subprocess.run(
-            sbatch_args, 
-            capture_output=True, 
-            text=True,
-            timeout=timeout,
-            )
+        if DRYRUN:
+            print("Not actually running but this would be the command:\n\n", sbatch_args)
+            job = Job()
+            job.id = "DRYRUN_JOB_ID"
+            return job
+        else:
+            result = subprocess.run(
+                sbatch_args, 
+                capture_output=True, 
+                text=True,
+                timeout=timeout,
+                )
+            
+            if result.returncode != 0:
+                raise RuntimeError(f"Failed to submit job in {timeout} sec: {result.stderr}")
+            
+            # Extract job ID from "Submitted batch job 12345"
+            job = Job()
+            job.id = result.stdout.strip().split()[-1]
+            return job
         
-        if result.returncode != 0:
-            raise RuntimeError(f"Failed to submit job in {timeout} sec: {result.stderr}")
-        
-        # Extract job ID from "Submitted batch job 12345"
-        job = Job()
-        job.id = result.stdout.strip().split()[-1]
-        return job
+    
+    def cancel_job(self, job_id: str) -> None:
+        """Cancel a job given its job ID."""
+        if DRYRUN:
+            print(f"DRYRUN: Would cancel job {job_id}")
+        else:
+            result = subprocess.run(["scancel", job_id], capture_output=True, text=True)
+            if result.returncode != 0:
+                raise RuntimeError(f"Failed to cancel job {job_id}: {result.stderr}")
         
 
 def _params_from_flavour(flavour: ListFlavour) -> Dict[str, str]:
@@ -324,17 +432,6 @@ class ArkitektContext:
     network: str = field(default=ARKITEKT_NETWORK)
     resources: List[Resource] = field(default_factory=list)
 
-
-# Map Docker container status to PodStatus
-pod_status_mapping = {
-    "created": PodStatus.PENDING,
-    "running": PodStatus.RUNNING,
-    "paused": PodStatus.STOPPED,
-    "restarting": PodStatus.PENDING,
-    "removing": PodStatus.STOPPING,
-    "exited": PodStatus.STOPPED,
-    "dead": PodStatus.FAILED,
-}
 
 @startup
 async def on_startup(instance_id: str) -> ArkitektContext:
@@ -396,61 +493,53 @@ def container_checker(context: ArkitektContext) -> None: # @jhnnsrs When we use 
     while True:
         print("Checking containers...")
         # SQUEUE UPDATING STATUS FOR ALL PODS RUNNING ON THIS INSTANCE
-        docker = context.docker
+        manager = context.manager
 
-        my_containers = []
-        container = docker.containers.list(all=True) # list all JOBS ($squeue -u $USER)
-        for c in container:
-            if "arkitekt.live.kabinet" in c.labels:
-                classifier = c.labels["arkitekt.live.kabinet"]
-                if classifier != ME:
-                    continue
-                my_containers.append(c)
+        my_jobs = []
+        jobs = manager.list_user_queue()
+        for job in jobs:
+            if ME not in job.comment:
+                continue
+            my_jobs.append(job)
 
-        for container in my_containers:
-            
-            
-            
-            old_status = pod_status.get(container.id, None)
-            if container.status != old_status:
+        for job in my_jobs:
+            old_status = pod_status.get(job.id, None)
+            if job.status != old_status:
                 
                 try:
-                    pod = my_pod_at(context.instance_id, container.id)
+                    pod = my_pod_at(context.instance_id, job.id)
                 except Exception as e:
                     print("Error getting pod", e)
-                    print("Container is not a pod anymore, removing", container.id)
-                    # scancel
-                    container.stop()
-                    container.remove()
+                    print("Job is not a pod anymore, removing", job.id)
+                    manager.cancel_job(job.id)
                     continue
                 
-                
                 # Get the appropriate pod status, default to UNKOWN for unmapped statuses
-                new_pod_status = pod_status_mapping.get(container.status, PodStatus.UNKOWN)
+                new_pod_status = pod_status_mapping.get(job.status, PodStatus.UNKOWN)
                 
                 p = update_pod(
-                    local_id=container.id,
+                    local_id=job.id,
                     status=new_pod_status,
                     instance_id=context.instance_id,
                 )
 
-                pod_status[container.id] = container.status
-                print(f"Updated Container Status: {old_status} -> {new_pod_status}")
+                pod_status[job.id] = job.status
+                print(f"Updated Slurm Job Status: {old_status} -> {new_pod_status}")
 
-                try:
-                    logs = container.logs(tail=60)
-                    dump_logs(p.id, logs.decode("utf-8")) # TODO: figure out
-                except Exception as e:
-                    print("Error getting container logs", e)
-                    
-                    
+                # TODO: Do we need to update the logs here?
+                #
+                # try:
+                #     logs = container.logs(tail=60)
+                #     dump_logs(p.id, logs.decode("utf-8")) # TODO: figure out
+                # except Exception as e:
+                #     print("Error getting container logs", e)
+                      
+        # TODO: NODE STATUS UPDATER
+        #
         # run sinfo to get the available nodes
-        #        
-        
-        # if node has change
-        # update_node(node_id, status)  
-                    
-                    
+        # for node in resources:       
+        #   if node has change
+        #       update_node(node_id, status)        
 
         koil.sleep(5)
 
@@ -480,7 +569,7 @@ def stop(pod: Pod, context: ArkitektContext) -> Pod:
     """
     Stops a pod by stopping and does not start it again.
     """
-    context.manager.stop_pod(pod.local_id)
+    context.manager.cancel_job(pod.local_id)
     return pod
 
 
@@ -520,11 +609,11 @@ def auto_install(context: ArkitektContext, definition: Definition) -> Pod:
     return pod
 
 
-# ToDo: @jhnnsrs I don't have a way to pass a resource yet
+# TODO: @jhnnsrs I don't have a way to pass a resource yet
 @register
 def deploy_flavour(flavour: Flavour, context: ArkitektContext) -> Pod:
     """
-    Deploys a specific flavour on the current docker instance.
+    Deploys a specific flavour of an App on the MDC-Cluster.
     """
 
     manager: SlurmClient = context.manager
@@ -646,47 +735,19 @@ def deploy_flavour(flavour: Flavour, context: ArkitektContext) -> Pod:
 
 @register
 def deploy(release: Release, context: ArkitektContext) -> Pod:
-    """Deploy
-
-    Deploys a release to the current docker instance.
-
-
-    Parameters
-    ----------
-
-    release: Release
-        The release to deploy
-
-    context: ArkitektContext
-        The context of the current instance
-
-    
-    Returns
-    -------
-
-    Pod
-        The pod that was deployed
-
+    """
+    Deploys an App on the MDC Cluster.
     """
 
-
-    print(release)
-    docker: DockerClient = context.docker
+    manager: SlurmClient = context.manager
     caddy_url = context.gateway
     network = context.network
 
     # run sinfo to get the available nodes
-    # list of 
+    # list of nodes
+    # sleect best based on selector and qualifiers
     
-
-
-    flavour = release.flavours[0]
-    
-    
-    
-    
-    
-    
+    release = flavour.release
 
     progress(0)
 
@@ -697,109 +758,99 @@ def deploy(release: Release, context: ArkitektContext) -> Pod:
     )
 
     client = create_client(
-            manifest=ManifestInput(
-                identifier=release.app.identifier,
-                version=release.version,
-                scopes=flavour.manifest["scopes"],
-                requirements=[Requirement(**req.model_dump()) for req in flavour.requirements],
-                publicSources=[
-                    PublicSourceInput(kind=PublicSourceKind.GITHUB, url=flavour.repo.url)
-                ]
-            ),
-           
+        manifest=ManifestInput(
+            identifier=release.app.identifier,
+            version=release.version,
+            scopes=flavour.manifest["scopes"],
+            requirements=[Requirement(**req.model_dump()) for req in flavour.requirements],
+            publicSources=[
+                PublicSourceInput(kind=PublicSourceKind.GITHUB, url=flavour.repo.url)
+            ]
+        ),   
     )
 
-    # Track progress of each layer and global GB info
-    layer_progress = {}
-    last_update = time.time()
-    current_status = ""
-    status_updates = 5
+    # Comment: With slurm we could pull to some shared storage like scratch if we want to
+    #           but for now we just run on the node which includes pulling the image 
+    #
+    # # Track progress of each layer and global GB info
+    # layer_progress = {}
+    # last_update = time.time()
+    # current_status = ""
+    # status_updates = 5
     
-    progress(10, "Pulling image")
-    for line in docker.api.pull(flavour.image.image_string, stream=True, decode=True):
-        if 'id' in line and 'progress' in line:
-            # Update progress based on pull status
-            progress_detail = line.get('progressDetail', {})
-            if progress_detail and 'current' in progress_detail and 'total' in progress_detail:
-                layer_id = line['id']
-                layer_progress[layer_id] = (progress_detail['current'] / progress_detail['total']) * 100
-                avg_progress = int(sum(layer_progress.values()) / len(layer_progress)) // 2
+    # progress(10, "Pulling image")
+    # for line in docker.api.pull(flavour.image.image_string, stream=True, decode=True):
+    #     if 'id' in line and 'progress' in line:
+    #         # Update progress based on pull status
+    #         progress_detail = line.get('progressDetail', {})
+    #         if progress_detail and 'current' in progress_detail and 'total' in progress_detail:
+    #             layer_id = line['id']
+    #             layer_progress[layer_id] = (progress_detail['current'] / progress_detail['total']) * 100
+    #             avg_progress = int(sum(layer_progress.values()) / len(layer_progress)) // 2
                 
-                # Extract GB info without progress symbols
-                progress_str = line.get('progress', '')
-                progress_str = progress_str.replace('\[', '').replace('>', '').replace('\]', '').replace('=', '')
-                gb_info = ' '.join(word for word in progress_str.split() if 'GB' in word)
+    #             # Extract GB info without progress symbols
+    #             progress_str = line.get('progress', '')
+    #             progress_str = progress_str.replace('\[', '').replace('>', '').replace('\]', '').replace('=', '')
+    #             gb_info = ' '.join(word for word in progress_str.split() if 'GB' in word)
                 
-                current_status = f"Pulling: {line.get('status', '')}"
-                if gb_info:
-                    current_status += f" - {gb_info}"
+    #             current_status = f"Pulling: {line.get('status', '')}"
+    #             if gb_info:
+    #                 current_status += f" - {gb_info}"
                 
-                # Only update progress every 10 seconds
-                if time.time() - last_update >= status_updates:
-                    progress(avg_progress, current_status)
-                    last_update = time.time()
+    #             # Only update progress every 10 seconds
+    #             if time.time() - last_update >= status_updates:
+    #                 progress(avg_progress, current_status)
+    #                 last_update = time.time()
                     
-        elif 'status' in line:
-            current_status = f"Status: {line['status']}"
-            if time.time() - last_update >= status_updates:
-                progress(30, current_status)
-                last_update = time.time()
+    #     elif 'status' in line:
+    #         current_status = f"Status: {line['status']}"
+    #         if time.time() - last_update >= status_updates:
+    #             progress(30, current_status)
+    #             last_update = time.time()
 
-    progress(60, "Pulled image")
-    progress(60, "Pulled image")
+    # progress(60, "Pulled image")
 
     deployment = create_deployment(
         flavour=flavour,
         instance_id=context.instance_id,
         local_id=flavour.image.image_string,
-        last_pulled=datetime.datetime.now(),
+        # last_pulled=datetime.datetime.now(),
     )
-
     progress(70, "Starting container")
 
+    flavour_params = _params_from_flavour(flavour)
 
-    print(os.getenv("ARKITEKT_GATEWAY"))
-
-    # COnver step here for apptainer
-
-    extra_params = _docker_params_from_flavour(flavour)
-
-    print(extra_params)
-
-    # sbatch async run here
-    # job_ID = subprocess.run(["sbatch", "script.sh"], capture_output=True, text=True)
-    container = docker.containers.run(
-        flavour.image.image_string,
-        detach=True,
-        labels={
+    job = manager.run_job(
+        context=context,
+        image_url =flavour.image.image_string,
+        comment={
             "arkitekt.live.kabinet": ME,
             "arkitekt.live.kabinet.deployment": deployment.id,
-        },
-        environment={"FAKTS_TOKEN": client.token},
-        command=f"arkitekt-next run prod --token {client.token} --url {caddy_url}",
-        network=network,
-        **extra_params
-        
+            },
+        environment={
+            "FAKTS_TOKEN": client.token,
+            },
+        client_token=client.token,
+        caddy_url=caddy_url,
+        extra_params=flavour_params,
     )
 
-    print(
-        "Deployed container on network",
-        network,
-        client.token,
-        caddy_url,
-        container.name,
-    )
-    
+    # print(
+    #     "Deployed container on network",
+    #     network,
+    #     client.token,
+    #     caddy_url,
+    #     container.name,
+    # )
+
     progress(90)
-
-    resource = random.choice(context.resources)
 
     z = create_pod(
         deployment=deployment,
         instance_id=context.instance_id,
-        local_id=container.id, # job_ID
+        local_id=job.id,
         client_id=client.oauth2_client.client_id,
-        resource=resource,
+        resource=job.resource,
     )
 
     return z

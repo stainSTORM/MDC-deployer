@@ -1,0 +1,6 @@
+author: Alexander Wilhelmi
+entrypoint: app
+identifier: mdc-deployer
+scopes:
+- read
+version: 0.0.1
