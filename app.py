@@ -1,3 +1,4 @@
+import asyncio
 import datetime
 import os
 import random
@@ -44,10 +45,11 @@ from enum import Enum
 from typing import Optional, Dict
 import re
 import subprocess
+from itertools import chain
 # Connect to local Dockers
 
 
-ME = os.getenv("ME_ID", "FAKE GOD")
+ME = os.getenv("ME_ID", "FAKEGOD")
 ARKITEKT_GATEWAY = os.getenv("ARKITEKT_GATEWAY", "caddy")
 ARKITEKT_NETWORK = os.getenv("ARKITEKT_NETWORK", "next_default")
 DRYRUN = True
@@ -221,11 +223,17 @@ class SlurmClient:
                 # Add partition if it's new
                 if partition not in nodes_dict[node_name]['partitions']:
                     nodes_dict[node_name]['partitions'].append(partition)
-                    # Update the partitions qualifier
+                    # Update the partitions qualifier by creating a new list
+                    new_qualifiers = []
                     for q in nodes_dict[node_name]['qualifiers']:
                         if q.key == 'partitions':
-                            q.value = ','.join(nodes_dict[node_name]['partitions'])
-                            break
+                            # Create a new QualifierInput with updated value
+                            new_qualifiers.append(
+                                QualifierInput(key="partitions", value=','.join(nodes_dict[node_name]['partitions']))
+                            )
+                        else:
+                            new_qualifiers.append(q)
+                    nodes_dict[node_name]['qualifiers'] = new_qualifiers
         
         return list(nodes_dict.values())
 
@@ -318,6 +326,7 @@ class SlurmClient:
     def run_job(       
         self,
         context: "ArkitektContext",
+        flavour: Flavour,
         image_url : str,
         comment: Dict[str, str],
         environment: Dict[str, str],
@@ -339,11 +348,20 @@ class SlurmClient:
             """ This function decides on which node and with which gres to run the job.
                 It also constructs the command to run inside the apptainer container.
             """
-            node = maxg06  # Placeholder for node selection logic
-            gres = "gpu:1"  # Placeholder for gres selection logic
+            docker_inspect_workdir = subprocess.run(["srun", "-n", "1", "apptainer", "--silent", "exec", "docker://quay.io/skopeo/stable:latest", "skopeo", "inspect", "--tls-verify=false", "--config", "--format='{{ .Config.WorkingDir }}'", f"docker://{flavour.image.image_string}"], text=True, capture_output=True)
+            print("Docker inspect working dir:", docker_inspect_workdir.stdout)
+                        
+            nodelist = ["maxg06"]  # Placeholder for node selection logic
+            partition = ["gpu"]  # Placeholder for partition selection logic
+            gres = ["gpu:1"]  # Placeholder for gres selection logic
+            
             command = [ # Placeholder for command construction logic
                 "apptainer",
                 "exec",
+                # Make the container filesystem writable using overlay on local scratch
+                # This allows writes anywhere in the container without modifying the image
+                "--overlay",
+                "/fast/project/PG_GW_Schmidt_OpenUC2/.apptainer_overlay",
                 # This is a bit hacky but we get the working dir from docker inspect
                 "--pwd",
                 str(docker_inspect_workdir.stdout.replace("'","").replace("\n","")),
@@ -355,6 +373,8 @@ class SlurmClient:
                 "/etc/pki/tls/certs/ca-bundle.crt:/etc/ssl/certs/ca-certificates.crt",
                 # Insert logic here to either use --nv or --rocm based on GPU flavour
                 "--nv",
+                # The docker image to run
+                "docker://"+flavour.image.image_string,
                 # The command we run inside the container
                 "arkitekt-next",
                 "run",
@@ -365,25 +385,32 @@ class SlurmClient:
                 f"{client_token if client_token else ''}",
             ]        
             comment = [ME]
-            return node, gres, command, comment
+            return nodelist, partition, gres, command, comment
 
-        node, gres, command, comment = do_complicated_selection_logic()
+        nodelist, partition, gres, command, comment = do_complicated_selection_logic(context)
 
         sbatch_args = [
             "sbatch",
         ]
         
-        if node:
-            sbatch_args.extend(["--nodelist", node])
+        # Set Apptainer cache directory
+        sbatch_args.extend(["--export", "ALL,APPTAINER_TMPDIR=/fast/project/PG_GW_Schmidt_OpenUC2/.apptainer_tmp,APPTAINER_CACHEDIR=/fast/project/PG_GW_Schmidt_OpenUC2/.apptainer_cache"])
+        
+        if nodelist:
+            sbatch_args.extend(["--nodelist", ",".join(nodelist)])
+        if partition:
+            sbatch_args.extend(["--partition", ",".join(partition)])
         if gres:
-            sbatch_args.extend(["--gres", gres])
-        if command:
-            sbatch_args.extend(["--wrap", command])
+            sbatch_args.extend(["--gres", ",".join(gres)])
         if comment:
             sbatch_args.extend(["--comment", ",".join(comment)])
-        
+        if command:
+            sbatch_args.extend(["--wrap", " ".join(command)])
+            # TODO: Missing quotes around command?
+       
         if DRYRUN:
-            print("Not actually running but this would be the command:\n\n", sbatch_args)
+            print("Not actually running but this would be the command:\n\n", " ".join(sbatch_args), "\n\n")
+            print(sbatch_args)
             job = Job()
             job.id = "DRYRUN_JOB_ID"
             return job
@@ -394,7 +421,7 @@ class SlurmClient:
                 text=True,
                 timeout=timeout,
                 )
-            
+        
             if result.returncode != 0:
                 raise RuntimeError(f"Failed to submit job in {timeout} sec: {result.stderr}")
             
@@ -428,6 +455,7 @@ class ArkitektContext:
     backend: Backend
     manager: SlurmClient
     instance_id: str
+    endpoint_url: str
     gateway: str = field(default=ARKITEKT_GATEWAY)
     network: str = field(default=ARKITEKT_NETWORK)
     resources: List[Resource] = field(default_factory=list)
@@ -445,19 +473,23 @@ async def on_startup(instance_id: str) -> ArkitektContext:
     
     print(f"Found {len(slurm_nodes)} Slurm nodes")
     
-    resources = []
-    for node_info in slurm_nodes:
-        print(f"Declaring resource: {node_info['name']} (state: {node_info['state']}, cpus: {node_info['cpus']}, gpu: {node_info['gpu']})")
-        resource = await adeclare_resource(
+    # Declare all resources in parallel to avoid timeout
+    print("Declaring resources in parallel...")
+    resource_tasks = [
+        adeclare_resource(
             local_id=node_info['local_id'],
             backend=backend.id,
             name=node_info['name'],
             qualifiers=node_info['qualifiers']
         )
-        resources.append(resource)
+        for node_info in slurm_nodes
+    ]
+    resources = await asyncio.gather(*resource_tasks)
+    print(f"Successfully declared {len(resources)} resources")
 
     return ArkitektContext(
         manager=slurm_client,
+        endpoint_url=os.getenv("ARKITEKT_URL", "go.arkitekt.live"),
         gateway=ARKITEKT_GATEWAY,
         network=ARKITEKT_NETWORK,
         backend=backend,
@@ -498,32 +530,32 @@ def container_checker(context: ArkitektContext) -> None: # @jhnnsrs When we use 
         my_jobs = []
         jobs = manager.list_user_queue()
         for job in jobs:
-            if ME not in job.comment:
+            if ME not in job['comment']:
                 continue
             my_jobs.append(job)
 
         for job in my_jobs:
-            old_status = pod_status.get(job.id, None)
-            if job.status != old_status:
+            old_status = pod_status.get(job['job_id'], None)
+            if job['state'] != old_status:
                 
                 try:
-                    pod = my_pod_at(context.instance_id, job.id)
+                    pod = my_pod_at(context.instance_id, job['job_id'])
                 except Exception as e:
                     print("Error getting pod", e)
-                    print("Job is not a pod anymore, removing", job.id)
-                    manager.cancel_job(job.id)
+                    print("Job is not a pod anymore, removing", job['job_id'])
+                    manager.cancel_job(job['job_id'])
                     continue
                 
                 # Get the appropriate pod status, default to UNKOWN for unmapped statuses
-                new_pod_status = pod_status_mapping.get(job.status, PodStatus.UNKOWN)
+                new_pod_status = pod_status_mapping.get(job['state'], PodStatus.UNKOWN)
                 
                 p = update_pod(
-                    local_id=job.id,
+                    local_id=job['job_id'],
                     status=new_pod_status,
                     instance_id=context.instance_id,
                 )
 
-                pod_status[job.id] = job.status
+                pod_status[job['job_id']] = job['state']
                 print(f"Updated Slurm Job Status: {old_status} -> {new_pod_status}")
 
                 # TODO: Do we need to update the logs here?
@@ -699,6 +731,7 @@ def deploy_flavour(flavour: Flavour, context: ArkitektContext) -> Pod:
 
     job = manager.run_job(
         context=context,
+        flavour=flavour,
         image_url =flavour.image.image_string,
         comment={
             "arkitekt.live.kabinet": ME,
@@ -709,7 +742,7 @@ def deploy_flavour(flavour: Flavour, context: ArkitektContext) -> Pod:
             },
         client_token=client.token,
         caddy_url=caddy_url,
-        extra_params=flavour_params,
+        flavour_params=flavour_params,
     )
 
     # print(
@@ -747,7 +780,7 @@ def deploy(release: Release, context: ArkitektContext) -> Pod:
     # list of nodes
     # sleect best based on selector and qualifiers
     
-    release = flavour.release
+    flavour = release.flavours[0]
 
     progress(0)
 
@@ -822,7 +855,8 @@ def deploy(release: Release, context: ArkitektContext) -> Pod:
 
     job = manager.run_job(
         context=context,
-        image_url =flavour.image.image_string,
+        flavour=flavour,
+        image_url=flavour.image.image_string,
         comment={
             "arkitekt.live.kabinet": ME,
             "arkitekt.live.kabinet.deployment": deployment.id,
@@ -832,7 +866,7 @@ def deploy(release: Release, context: ArkitektContext) -> Pod:
             },
         client_token=client.token,
         caddy_url=caddy_url,
-        extra_params=flavour_params,
+        flavour_params=flavour_params,
     )
 
     # print(
